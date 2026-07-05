@@ -323,7 +323,10 @@ function getVibratoValueAt(note, absoluteBlick, groupOffset, timeAxis, group) {
   var jitterNoise = 1.0;
   if (config.params.vibratoJitter > 0) {
     var jVal = config.params.vibratoJitter;
-    var tFactor = relPos * 0.001; 
+    var currentAbsBlick = absoluteBlick + groupOffset;
+    var startAbsBlick = config.vibratoStartPosition + groupOffset;
+    var relSec = timeAxis.getSecondsFromBlick(currentAbsBlick) - timeAxis.getSecondsFromBlick(startAbsBlick);
+    var tFactor = relSec; 
     var noise = (Math.sin(tFactor * 13.1) * 0.4 + Math.sin(tFactor * 27.3) * 0.3 + Math.sin(tFactor * 59.1) * 0.3);
     jitterNoise = 1.0 + (noise * 0.25 * jVal);
   }
@@ -454,9 +457,14 @@ function addPitchControlsToNote(note, groupRef) {
     if (periodBlicks > 0) {
       var vibratoPoints = [];
       var currentPosition = vibratoStartPosition;
-      var stepBlicks = periodBlicks / 8; // 8 points per cycle
+      var stepBlicks = periodBlicks / 8;
 
-      while (currentPosition < rangeEnd && vibratoPoints.length < 200) {
+      var minStepBlicks = secondsToBlicksAt(0.002, absVibratoStart, timeAxis);
+      if (stepBlicks < minStepBlicks) {
+        stepBlicks = minStepBlicks;
+      }
+
+      while (currentPosition < rangeEnd) {
         var relPos = currentPosition - vibratoStartPosition;
         var pitchOffset = getVibratoValueAt(note, currentPosition, groupOffset, timeAxis, group);
         vibratoPoints.push([relPos, pitchOffset]);
