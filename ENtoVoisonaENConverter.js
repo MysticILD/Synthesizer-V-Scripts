@@ -48,9 +48,9 @@ function splitWordIntoSyllables(word, numSyllables) {
 
 function main() {
     var project = SV.getProject();
+    project.newUndoRecord();
     var numTracks = project.getNumTracks();
     var totalProcessed = 0;
-    SV.getProject().newUndoRecord();
     for (var t = 0; t < numTracks; t++) {
         var track = project.getTrack(t);
         var numGroups = track.getNumGroups();

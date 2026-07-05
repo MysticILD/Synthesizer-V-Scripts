@@ -220,6 +220,7 @@ function main() {
         return;
     }
     var project = SV.getProject();
+    project.newUndoRecord();
     var numTracks = project.getNumTracks();
     var totalProcessed = 0;
     for (var t = 0; t < numTracks; t++) {
