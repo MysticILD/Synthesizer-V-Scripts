@@ -3,7 +3,7 @@ function getClientInfo() {
     "name": "Manual Pitch Mode",
     "category": "MysticTools",
     "author": "MysticILD",
-    "versionNumber": 4,
+    "versionNumber": 1,
     "minEditorVersion": 131329,
     "type": "SidePanelSection"
   };
@@ -92,11 +92,24 @@ statusTextValue.setEnabled(false);
 
 var PITCH_CONTROL_KEYS = {
   "manualModeFlag": "mm_Flag",
-  "ownerOnset": "mm_OwnerOnset"
+  "ownerOnset": "mm_OwnerOnset",
+  "ownerId": "mm_OwnerId"
 };
 
-var pendingApplyVersion = 0;
+var EXPRESSION_DATA_KEYS = {
+  "owned": "mm_ExpressionOwned",
+  "valueX": "mm_OriginalExpX",
+  "valueY": "mm_OriginalExpY"
+};
+
 var vibratoCache = {};
+var isLoadingControls = false;
+var isApplying = false;
+var isRestoringSelection = false;
+var applyGeneration = 0;
+var isTimeoutRunning = false;
+var lastChangeTime = 0;
+var timeoutGeneration = -1;
 
 function loadNoteParameters(note) {
   var ret = { "enabled": false };
@@ -104,7 +117,7 @@ function loadNoteParameters(note) {
   for (var key in controls) {
     var noteValue = note.getScriptData(controls[key].paramKey);
     if (noteValue !== undefined) {
-      ret[key] = noteValue;
+      ret[key] = normaliseParameter(key, noteValue);
       if (key !== "manualModeEnabled") {
         hasAnyParam = true;
       }
@@ -112,35 +125,104 @@ function loadNoteParameters(note) {
       ret[key] = controls[key].defaultValue;
     }
   }
-
   var explicitEnabled = note.getScriptData("mm_Enabled");
   if (explicitEnabled !== undefined) {
-    ret.manualModeEnabled = explicitEnabled;
-    ret.enabled = explicitEnabled;
+    ret.manualModeEnabled = explicitEnabled === true || explicitEnabled === "true";
+    ret.enabled = ret.manualModeEnabled;
   } else {
     ret.manualModeEnabled = hasAnyParam;
     ret.enabled = hasAnyParam;
   }
-
   return ret;
+}
+
+function normaliseParameter(key, value) {
+  if (key === "manualModeEnabled" || key === "invertVibratoDirection") {
+    return value === true || value === "true";
+  }
+  var numberValue = Number(value);
+  if (!isFinite(numberValue)) {
+    return controls[key].defaultValue;
+  }
+  var limits = {
+    "pitchTransitionOffset": [-0.5, 0.5],
+    "pitchTransitionDurationLeft": [0, 0.5],
+    "pitchTransitionDurationRight": [0, 0.5],
+    "pitchTransitionDepthLeft": [-6, 6],
+    "pitchTransitionDepthRight": [-6, 6],
+    "vibratoStart": [0, 1],
+    "vibratoLeftEase": [0.02, 0.5],
+    "vibratoRightEase": [0.02, 0.5],
+    "vibratoDepth": [0, 2],
+    "vibratoFrequency": [1, 10],
+    "vibratoPhase": [-1, 1],
+    "vibratoJitter": [0, 2]
+  };
+  var range = limits[key];
+  if (range) {
+    numberValue = Math.max(range[0], Math.min(range[1], numberValue));
+  }
+  return numberValue;
 }
 
 function saveNoteParameters(note, params) {
   for (var key in controls) {
-    note.setScriptData(controls[key].paramKey, params[key]);
+    note.setScriptData(controls[key].paramKey, normaliseParameter(key, params[key]));
   }
 }
 
-function resetNoteParameters(note) {
-  for (var key in controls) {
-    note.removeScriptData(controls[key].paramKey);
+function getNoteId(note) {
+  return String(note.getIndexInParent()) + "@" + String(note.getOnset()) + ":" + String(note.getDuration());
+}
+
+function getNoteExpressionValues(note) {
+  var attributes = typeof note.getAttributes === "function" ? note.getAttributes() : {};
+  attributes = attributes || {};
+  return {
+    "x": attributes.expValueX === undefined ? 0 : attributes.expValueX,
+    "y": attributes.expValueY === undefined ? 0 : attributes.expValueY
+  };
+}
+
+function enableManualExpression(note) {
+  if (note.getScriptData(EXPRESSION_DATA_KEYS.owned) !== true) {
+    var original = getNoteExpressionValues(note);
+    note.setScriptData(EXPRESSION_DATA_KEYS.valueX, original.x);
+    note.setScriptData(EXPRESSION_DATA_KEYS.valueY, original.y);
+    note.setScriptData(EXPRESSION_DATA_KEYS.owned, true);
   }
+  note.setAttributes({ "expValueX": -1, "expValueY": -1 });
+  if (typeof note.setPitchAutoMode === "function") {
+    note.setPitchAutoMode(false);
+  }
+}
+
+function restoreManualExpression(note) {
+  if (typeof note.setPitchAutoMode === "function") {
+    note.setPitchAutoMode(true);
+  }
+  if (note.getScriptData(EXPRESSION_DATA_KEYS.owned) !== true) {
+    var current = getNoteExpressionValues(note);
+    if (current.x === -1 && current.y === -1) {
+      note.setAttributes({ "expValueX": 0, "expValueY": 0 });
+    }
+    return;
+  }
+  note.setAttributes({
+    "expValueX": note.getScriptData(EXPRESSION_DATA_KEYS.valueX),
+    "expValueY": note.getScriptData(EXPRESSION_DATA_KEYS.valueY)
+  });
+  note.removeScriptData(EXPRESSION_DATA_KEYS.owned);
+  note.removeScriptData(EXPRESSION_DATA_KEYS.valueX);
+  note.removeScriptData(EXPRESSION_DATA_KEYS.valueY);
 }
 
 function updateWidgetValues(params) {
+  isLoadingControls = true;
   for (var key in controls) {
     controls[key].value.setValue(params[key]);
   }
+  isLoadingControls = false;
 }
 
 function loadNoteParametersFromWidgetValues() {
@@ -167,32 +249,14 @@ function findNextNote(currentNote, group) {
   return null;
 }
 
+function isContiguous(noteA, noteB) {
+  if (!noteA || !noteB) return false;
+  return Math.abs(noteB.getOnset() - noteA.getEnd()) <= 10;
+}
+
 function isManualModeEnabled(note) {
   var params = loadNoteParameters(note);
   return params.enabled;
-}
-
-function clearPitchControlsForNote(group, noteOnset, noteEnd, transitionWidth) {
-  var pitchControlsToRemove = [];
-  var tolerance = transitionWidth || (SV.QUARTER * 0.05);
-  for (var i = 0; i < group.getNumPitchControls(); i++) {
-    var pitchControl = group.getPitchControl(i);
-    if (pitchControl.getScriptData(PITCH_CONTROL_KEYS.manualModeFlag) === true) {
-      var owner = pitchControl.getScriptData(PITCH_CONTROL_KEYS.ownerOnset);
-      if (owner === noteOnset) {
-        pitchControlsToRemove.push(i);
-      } else if (owner === undefined) {
-        var pos = pitchControl.getPosition();
-        if (pos >= noteOnset - tolerance && pos <= noteEnd) {
-          pitchControlsToRemove.push(i);
-        }
-      }
-    }
-  }
-  
-  for (var i = pitchControlsToRemove.length - 1; i >= 0; i--) {
-    group.removePitchControl(pitchControlsToRemove[i]);
-  }
 }
 
 function secondsToBlicksAt(seconds, absoluteAnchorBlicks, timeAxis) {
@@ -201,85 +265,157 @@ function secondsToBlicksAt(seconds, absoluteAnchorBlicks, timeAxis) {
   return targetBlicks - absoluteAnchorBlicks;
 }
 
-function getVibratoConfig(note, groupOffset, timeAxis, group) {
-  var onset = note.getOnset();
-  if (vibratoCache[onset] !== undefined) {
-    return vibratoCache[onset];
-  }
+function ss(t) {
+  t = Math.max(0, Math.min(1, t));
+  return t * t * (3 - 2 * t);
+}
 
+function floatyEase(t) {
+  t = Math.max(0, Math.min(1, t));
+  return 0.5 - 0.5 * Math.cos(Math.PI * t);
+}
+
+function computeNoteGeometry(note, groupOffset, timeAxis, group) {
   var params = loadNoteParameters(note);
-  if (params.vibratoDepth <= 0 || params.vibratoFrequency <= 0) {
-    vibratoCache[onset] = null;
-    return null;
-  }
-
   var noteOnset = note.getOnset();
   var noteDuration = note.getDuration();
   var noteEnd = noteOnset + noteDuration;
   var absOnset = noteOnset + groupOffset;
   var basePitch = note.getPitch();
 
-  var rangeStart = Math.max(0, noteOnset - SV.QUARTER / 4);
   var previousNote = findPreviousNote(note, group);
-  if (previousNote) {
-    if (previousNote.getEnd() === noteOnset) {
-      rangeStart = previousNote.getOnset();
-    } else {
-      rangeStart = Math.max(rangeStart, previousNote.getEnd());
-    }
+  var hasContiguousPrevious = isContiguous(previousNote, note);
+  var previousParams = hasContiguousPrevious ? loadNoteParameters(previousNote) : null;
+
+  var nextNote = findNextNote(note, group);
+  var hasContiguousNext = isContiguous(note, nextNote);
+
+  var incomingLeftDurationSec = previousParams
+    ? previousParams.pitchTransitionDurationRight
+    : params.pitchTransitionDurationLeft;
+
+  if (!hasContiguousPrevious) {
+    incomingLeftDurationSec = Math.min(incomingLeftDurationSec, 0.05);
   }
 
-  var pitchDiff = previousNote ? (previousNote.getPitch() - basePitch) : 0;
-  var durationRightOfCurrentBlicks = secondsToBlicksAt(params.pitchTransitionDurationRight, noteEnd + groupOffset, timeAxis);
-  var rangeEnd = noteEnd;
-  var nextNote = findNextNote(note, group);
-  if (nextNote && nextNote.getOnset() === noteEnd && (nextNote.getPitch() - basePitch) !== 0) {
-    var nextNoteParams = loadNoteParameters(nextNote);
-    var nextNoteTransitionOffsetBlicks = secondsToBlicksAt(nextNoteParams.pitchTransitionOffset, nextNote.getOnset() + groupOffset, timeAxis);
-    var nextNoteTransitionPoint = nextNote.getOnset() + nextNoteTransitionOffsetBlicks;
-    rangeEnd = Math.min(rangeEnd, nextNoteTransitionPoint - durationRightOfCurrentBlicks - 1);
+  var outgoingRightSec = params.pitchTransitionDurationRight;
+  if (!hasContiguousNext) {
+    outgoingRightSec = Math.min(outgoingRightSec, 0.05);
   }
+  var outgoingRightBlicks = secondsToBlicksAt(outgoingRightSec, noteEnd + groupOffset, timeAxis);
 
   var transitionOffsetBlicks = secondsToBlicksAt(params.pitchTransitionOffset, absOnset, timeAxis);
   var transitionPoint = noteOnset + transitionOffsetBlicks;
-  transitionPoint = Math.max(transitionPoint, rangeStart);
-  transitionPoint = Math.min(transitionPoint, rangeEnd);
 
-  var prevParams = previousNote ? loadNoteParameters(previousNote) : null;
-  var prevDurationRightSec = prevParams ? prevParams.pitchTransitionDurationRight : 0.07;
-  var rawDurationLeftBlicks = secondsToBlicksAt(prevDurationRightSec, transitionPoint + groupOffset, timeAxis);
-  var maxLeftSpace = transitionPoint - rangeStart;
-  var durationLeftBlicks = Math.max(0, Math.min(rawDurationLeftBlicks, maxLeftSpace));
+  var durationLeftBlicks = secondsToBlicksAt(incomingLeftDurationSec, transitionPoint + groupOffset, timeAxis);
+  var durationRightBlicks = secondsToBlicksAt(params.pitchTransitionDurationLeft, transitionPoint + groupOffset, timeAxis);
 
-  var rawDurationRightBlicks = secondsToBlicksAt(params.pitchTransitionDurationLeft, transitionPoint + groupOffset, timeAxis);
-  var maxRightSpace = rangeEnd - transitionPoint;
-  var durationRightBlicks = Math.max(0, Math.min(rawDurationRightBlicks, maxRightSpace));
-
+  var transitionStart = transitionPoint - durationLeftBlicks;
   var transitionEnd = transitionPoint + durationRightBlicks;
-  var hasPrevContiguous = (previousNote && previousNote.getEnd() === noteOnset && pitchDiff !== 0);
-  var transitionBound = hasPrevContiguous ? transitionEnd : noteOnset;
-  var vibratoStartBlicks = secondsToBlicksAt(params.vibratoStart, absOnset, timeAxis);
-  var vibratoStartPosition = Math.max(noteOnset + vibratoStartBlicks, transitionBound);
+  var hasTransition = (durationLeftBlicks > 0 || durationRightBlicks > 0);
 
-  var vibratoLimit = noteEnd;
-  if (nextNote && nextNote.getOnset() === noteEnd && (nextNote.getPitch() - basePitch) !== 0) {
-    var nextNoteParams = loadNoteParameters(nextNote);
-    var nextNoteTransitionOffsetBlicks = secondsToBlicksAt(nextNoteParams.pitchTransitionOffset, nextNote.getOnset() + groupOffset, timeAxis);
-    vibratoLimit = nextNote.getOnset() + nextNoteTransitionOffsetBlicks;
+  var pitchDiff = hasContiguousPrevious ? (previousNote.getPitch() - basePitch) : 0;
+  var leftDepth = 0, rightDepth = 0;
+  if (hasTransition) {
+    var directionLeft, directionRight;
+    if (!hasContiguousPrevious) {
+      directionLeft = -1;
+      directionRight = 1;
+    } else if (pitchDiff < 0) {
+      directionLeft = -1;
+      directionRight = 1;
+    } else {
+      directionLeft = 1;
+      directionRight = -1;
+    }
+    leftDepth = hasContiguousPrevious
+      ? pitchDiff + previousParams.pitchTransitionDepthRight * directionLeft
+      : -params.pitchTransitionDepthLeft;
+    rightDepth = params.pitchTransitionDepthLeft * directionRight;
   }
 
+  var vibratoStartBlicks = secondsToBlicksAt(params.vibratoStart, absOnset, timeAxis);
+  var vibratoStartPosition = noteOnset + vibratoStartBlicks;
+
+  var vibratoLimit;
+  if (hasContiguousNext && nextNote) {
+    var nextAbsOnset = nextNote.getOnset() + groupOffset;
+    var nextTransitionOffsetBlicks = secondsToBlicksAt(
+      loadNoteParameters(nextNote).pitchTransitionOffset, nextAbsOnset, timeAxis);
+    var nextTransitionPoint = nextNote.getOnset() + nextTransitionOffsetBlicks;
+    var nextDurationLeftBlicks = secondsToBlicksAt(
+      params.pitchTransitionDurationRight, nextTransitionPoint + groupOffset, timeAxis);
+    var nextTransitionStart = nextTransitionPoint - nextDurationLeftBlicks;
+    vibratoLimit = Math.min(noteEnd, nextTransitionStart);
+  } else {
+    vibratoLimit = noteEnd - durationRightBlicks;
+  }
+
+  var curveStart = hasContiguousPrevious ? transitionStart : (hasTransition ? transitionStart : noteOnset);
+  var curveEnd = hasContiguousNext ? noteEnd : noteEnd + outgoingRightBlicks;
+
+  return {
+    params: params,
+    noteOnset: noteOnset,
+    noteDuration: noteDuration,
+    noteEnd: noteEnd,
+    absOnset: absOnset,
+    basePitch: basePitch,
+    previousNote: previousNote,
+    hasContiguousPrevious: hasContiguousPrevious,
+    previousParams: previousParams,
+    nextNote: nextNote,
+    hasContiguousNext: hasContiguousNext,
+    transitionPoint: transitionPoint,
+    durationLeftBlicks: durationLeftBlicks,
+    durationRightBlicks: durationRightBlicks,
+    transitionStart: transitionStart,
+    transitionEnd: transitionEnd,
+    hasTransition: hasTransition,
+    pitchDiff: pitchDiff,
+    leftDepth: leftDepth,
+    rightDepth: rightDepth,
+    vibratoStartPosition: vibratoStartPosition,
+    vibratoLimit: vibratoLimit,
+    outgoingRightBlicks: outgoingRightBlicks,
+    curveStart: curveStart,
+    curveEnd: curveEnd
+  };
+}
+
+function getVibratoConfig(note, groupOffset, timeAxis, group) {
+  var cacheKey = getNoteId(note);
+  if (vibratoCache[cacheKey] !== undefined) {
+    return vibratoCache[cacheKey];
+  }
+
+  var g = computeNoteGeometry(note, groupOffset, timeAxis, group);
+  var params = g.params;
+
+  if (params.vibratoDepth <= 0 || params.vibratoFrequency <= 0) {
+    vibratoCache[cacheKey] = null;
+    return null;
+  }
+
+  var vibratoStartPosition = g.vibratoStartPosition;
+  var vibratoLimit = g.vibratoLimit;
+
   var absVibratoStart = vibratoStartPosition + groupOffset;
-  var periodSeconds = 1.0 / params.vibratoFrequency;
-  var periodBlicks = secondsToBlicksAt(periodSeconds, absVibratoStart, timeAxis);
+  var periodBlicks = secondsToBlicksAt(1.0 / params.vibratoFrequency, absVibratoStart, timeAxis);
   if (periodBlicks <= 0) {
-    vibratoCache[onset] = null;
+    vibratoCache[cacheKey] = null;
     return null;
   }
 
   var totalVibratoBlicks = vibratoLimit - vibratoStartPosition;
+  if (totalVibratoBlicks <= 0) {
+    vibratoCache[cacheKey] = null;
+    return null;
+  }
+
   var easeInBlicks = secondsToBlicksAt(params.vibratoLeftEase, absVibratoStart, timeAxis);
-  var easeOutBlicks = secondsToBlicksAt(params.vibratoRightEase, vibratoLimit + groupOffset - 100, timeAxis);
-  
+  var easeOutBlicks = secondsToBlicksAt(params.vibratoRightEase, vibratoLimit + groupOffset, timeAxis);
+
   if (easeInBlicks + easeOutBlicks > totalVibratoBlicks) {
     var scale = totalVibratoBlicks / (easeInBlicks + easeOutBlicks);
     easeInBlicks *= scale;
@@ -296,28 +432,25 @@ function getVibratoConfig(note, groupOffset, timeAxis, group) {
     params: params
   };
 
-  vibratoCache[onset] = config;
+  vibratoCache[cacheKey] = config;
   return config;
 }
 
 function getVibratoValueAt(note, absoluteBlick, groupOffset, timeAxis, group) {
   var config = getVibratoConfig(note, groupOffset, timeAxis, group);
-  if (!config) {
-    return 0;
-  }
-
-  if (absoluteBlick < config.vibratoStartPosition || absoluteBlick > config.vibratoLimit) {
-    return 0;
-  }
+  if (!config) return 0;
+  if (absoluteBlick < config.vibratoStartPosition || absoluteBlick > config.vibratoLimit) return 0;
 
   var relPos = absoluteBlick - config.vibratoStartPosition;
-  var phase = relPos * 2 * Math.PI / config.periodBlicks + (config.params.vibratoPhase * 2 * Math.PI);
-  
+  var phase = relPos * 2 * Math.PI / config.periodBlicks + config.params.vibratoPhase * 2 * Math.PI;
+
   var depthMult = 1.0;
   if (relPos < config.easeInBlicks && config.easeInBlicks > 0) {
-    depthMult = relPos / config.easeInBlicks;
+    var t = relPos / config.easeInBlicks;
+    depthMult = t * t * (3 - 2 * t);
   } else if (relPos > config.totalVibratoBlicks - config.easeOutBlicks && config.easeOutBlicks > 0) {
-    depthMult = Math.max(0, (config.totalVibratoBlicks - relPos) / config.easeOutBlicks);
+    var t = Math.max(0, (config.totalVibratoBlicks - relPos) / config.easeOutBlicks);
+    depthMult = t * t * (3 - 2 * t);
   }
 
   var jitterNoise = 1.0;
@@ -326,236 +459,240 @@ function getVibratoValueAt(note, absoluteBlick, groupOffset, timeAxis, group) {
     var currentAbsBlick = absoluteBlick + groupOffset;
     var startAbsBlick = config.vibratoStartPosition + groupOffset;
     var relSec = timeAxis.getSecondsFromBlick(currentAbsBlick) - timeAxis.getSecondsFromBlick(startAbsBlick);
-    var tFactor = relSec; 
-    var noise = (Math.sin(tFactor * 13.1) * 0.4 + Math.sin(tFactor * 27.3) * 0.3 + Math.sin(tFactor * 59.1) * 0.3);
-    jitterNoise = 1.0 + (noise * 0.25 * jVal);
+    var noise = Math.sin(relSec * 13.1) * 0.4 + Math.sin(relSec * 27.3) * 0.3 + Math.sin(relSec * 59.1) * 0.3;
+    jitterNoise = 1.0 + noise * 0.25 * jVal;
   }
 
   var sinVal = Math.sin(phase);
-  if (config.params.invertVibratoDirection) {
-    sinVal = -sinVal;
-  }
+  if (config.params.invertVibratoDirection) sinVal = -sinVal;
 
   return config.params.vibratoDepth * 0.5 * depthMult * jitterNoise * sinVal;
 }
 
-function addPitchControlsToNote(note, groupRef) {
-  var params = loadNoteParameters(note);
+function tagManualPitchControl(pitchControl, note) {
+  pitchControl.setScriptData(PITCH_CONTROL_KEYS.manualModeFlag, true);
+  pitchControl.setScriptData(PITCH_CONTROL_KEYS.ownerId, getNoteId(note));
+  pitchControl.setScriptData(PITCH_CONTROL_KEYS.ownerOnset, note.getOnset());
+}
+
+function evalTransition(g, pos) {
+  var start = g.transitionStart;
+  var end = g.transitionEnd;
+  var P_prev = g.previousNote.getPitch();
+  var P_curr = g.basePitch;
+  var totalDelta = P_curr - P_prev;
+
+  if (pos <= start) return 0;
+  if (pos >= end) return totalDelta;
+
+  var totalDur = g.durationLeftBlicks + g.durationRightBlicks;
+  var lb = pos - start;
+
+  var pre = g.durationLeftBlicks > 0 ? g.durationLeftBlicks * 0.5 : 0;
+  var post = g.durationLeftBlicks + (g.durationRightBlicks > 0 ? g.durationRightBlicks * 0.5 : 0);
+
+  var scoop = 0;
+  if (g.durationLeftBlicks > 0 && lb <= pre) {
+    scoop = g.pitchDiff + (g.leftDepth - g.pitchDiff) * floatyEase(lb / pre);
+  } else if (lb <= post) {
+    var seg = post - pre;
+    scoop = g.leftDepth + (g.rightDepth - g.leftDepth) * floatyEase(seg > 0 ? (lb - pre) / seg : 1);
+  } else {
+    var seg = totalDur - post;
+    scoop = g.rightDepth * (1 - floatyEase(seg > 0 ? (lb - post) / seg : 1));
+  }
+
+  return (P_curr + scoop) - P_prev;
+}
+
+function evalIsolatedEntrance(g, pos) {
+  var start = g.transitionStart;
+  var end = g.transitionEnd;
+  if (pos <= start || pos >= end) return 0;
+  var lb = pos - start;
+  if (g.durationLeftBlicks > 0 && lb <= g.durationLeftBlicks) {
+    return g.leftDepth * ss(lb / g.durationLeftBlicks);
+  } else {
+    var rb = lb - g.durationLeftBlicks;
+    return g.leftDepth * (1 - ss(g.durationRightBlicks > 0 ? rb / g.durationRightBlicks : 1));
+  }
+}
+
+function evalIsolatedExit(g, pos) {
+  var peakPos = g.noteEnd;
+  var start = peakPos - g.durationRightBlicks;
+  var end = peakPos + g.outgoingRightBlicks;
+
+  if (pos <= start || pos >= end) return 0;
+
+  var outDepth = -g.params.pitchTransitionDepthRight;
+
+  if (pos <= peakPos) {
+    var seg = peakPos - start;
+    var relT = seg > 0 ? (pos - start) / seg : 1;
+    return outDepth * ss(relT);
+  } else {
+    var seg = end - peakPos;
+    var relT = seg > 0 ? (pos - peakPos) / seg : 1;
+    return outDepth * (1 - ss(relT));
+  }
+}
+
+function getPhraseBasePitchAt(phraseGeoms, pos) {
+  var N = phraseGeoms.length;
+  if (N === 0) return 0;
+
+  var g0 = phraseGeoms[0];
+  var pitch = g0.basePitch;
+
+  if (!g0.hasContiguousPrevious && g0.hasTransition) {
+    pitch += evalIsolatedEntrance(g0, pos);
+  }
+
+  for (var i = 1; i < N; i++) {
+    pitch += evalTransition(phraseGeoms[i], pos);
+  }
+
+  var gLast = phraseGeoms[N - 1];
+  if (!gLast.hasContiguousNext && gLast.outgoingRightBlicks > 0) {
+    pitch += evalIsolatedExit(gLast, pos);
+  }
+
+  return pitch;
+}
+
+function getPhraseVibratoAt(phraseNotes, phraseGeoms, pos, groupOffset, timeAxis, group) {
+  for (var i = 0; i < phraseNotes.length; i++) {
+    var g = phraseGeoms[i];
+    if (pos >= g.vibratoStartPosition && pos <= g.vibratoLimit) {
+      return getVibratoValueAt(phraseNotes[i], pos, groupOffset, timeAxis, group);
+    }
+  }
+  return 0;
+}
+
+function addPitchControlsToPhrase(phraseNotes, groupRef) {
+  if (phraseNotes.length === 0) return;
+
   var group = groupRef.getTarget();
   var project = SV.getProject();
   var timeAxis = project.getTimeAxis();
   var groupOffset = groupRef.getTimeOffset();
 
-  var noteOnset = note.getOnset();
-  var noteDuration = note.getDuration();
-  var noteEnd = noteOnset + noteDuration;
-  var basePitch = note.getPitch();
+  var geoms = [];
+  for (var i = 0; i < phraseNotes.length; i++) {
+    geoms.push(computeNoteGeometry(phraseNotes[i], groupOffset, timeAxis, group));
+  }
 
-  var absOnset = noteOnset + groupOffset;
-  var transitionOffsetBlicks = secondsToBlicksAt(params.pitchTransitionOffset, absOnset, timeAxis);
-  var transitionPoint = noteOnset + transitionOffsetBlicks;
+  var phraseStart = geoms[0].curveStart;
+  var phraseEnd = geoms[0].curveEnd;
+  for (var i = 1; i < geoms.length; i++) {
+    if (geoms[i].curveStart < phraseStart) phraseStart = geoms[i].curveStart;
+    if (geoms[i].curveEnd > phraseEnd) phraseEnd = geoms[i].curveEnd;
+  }
 
-  var rangeStart = Math.max(0, noteOnset - SV.QUARTER / 4);
-  var previousNote = findPreviousNote(note, group);
-  if (previousNote) {
-    if (previousNote.getEnd() === noteOnset) {
-      rangeStart = previousNote.getOnset();
-    } else {
-      rangeStart = Math.max(rangeStart, previousNote.getEnd());
+  var firstBasePitch = geoms[0].basePitch;
+  var maxStepBlicks = secondsToBlicksAt(0.005, geoms[0].absOnset, timeAxis);
+  var stepBlicks = maxStepBlicks;
+
+  for (var i = 0; i < phraseNotes.length; i++) {
+    var g = geoms[i];
+    if (g.params.vibratoDepth > 0 && g.params.vibratoFrequency > 0 && g.vibratoStartPosition < phraseEnd) {
+      var absVS = g.vibratoStartPosition + groupOffset;
+      var pb = secondsToBlicksAt(1.0 / g.params.vibratoFrequency, absVS, timeAxis);
+      var s = Math.max(pb / 48, secondsToBlicksAt(0.001, absVS, timeAxis));
+      if (s < stepBlicks) stepBlicks = s;
     }
   }
 
-  var durationRightOfCurrentBlicks = secondsToBlicksAt(params.pitchTransitionDurationRight, noteEnd + groupOffset, timeAxis);
-
-  var rangeEnd = noteEnd;
-  var nextNote = findNextNote(note, group);
-  if (nextNote && nextNote.getOnset() === noteEnd && (nextNote.getPitch() - basePitch) !== 0) {
-    var nextNoteParams = loadNoteParameters(nextNote);
-    var nextNoteTransitionOffsetBlicks = secondsToBlicksAt(nextNoteParams.pitchTransitionOffset, nextNote.getOnset() + groupOffset, timeAxis);
-    var nextNoteTransitionPoint = nextNote.getOnset() + nextNoteTransitionOffsetBlicks;
-    rangeEnd = Math.min(rangeEnd, nextNoteTransitionPoint - durationRightOfCurrentBlicks - 1);
+  function pitchAt(pos) {
+    var baseP = getPhraseBasePitchAt(geoms, pos);
+    var vibP = getPhraseVibratoAt(phraseNotes, geoms, pos, groupOffset, timeAxis, group);
+    return (baseP - firstBasePitch) + vibP;
   }
 
-  transitionPoint = Math.max(transitionPoint, rangeStart);
-  transitionPoint = Math.min(transitionPoint, rangeEnd);
-
-  var prevParams = previousNote ? loadNoteParameters(previousNote) : null;
-  var prevDurationRightSec = prevParams ? prevParams.pitchTransitionDurationRight : 0.07;
-  var prevDepthRightSmt = prevParams ? prevParams.pitchTransitionDepthRight : 0.15;
-
-  var rawDurationLeftBlicks = secondsToBlicksAt(prevDurationRightSec, transitionPoint + groupOffset, timeAxis);
-  var maxLeftSpace = transitionPoint - rangeStart;
-  var durationLeftBlicks = Math.max(0, Math.min(rawDurationLeftBlicks, maxLeftSpace));
-
-  var rawDurationRightBlicks = secondsToBlicksAt(params.pitchTransitionDurationLeft, transitionPoint + groupOffset, timeAxis);
-  var maxRightSpace = rangeEnd - transitionPoint;
-  var durationRightBlicks = Math.max(0, Math.min(rawDurationRightBlicks, maxRightSpace));
-
-  var transitionStart = transitionPoint - durationLeftBlicks;
-  var transitionEnd = transitionPoint + durationRightBlicks;
-
-  var pitchDiff = previousNote ? (previousNote.getPitch() - basePitch) : 0;
-  if (previousNote && previousNote.getEnd() === noteOnset && pitchDiff !== 0 && (durationLeftBlicks > 0 || durationRightBlicks > 0)) {
-    var directionLeft = pitchDiff < 0 ? -1 : 1;
-    var directionRight = pitchDiff < 0 ? 1 : -1;
-    var tPoints = [];
-    
-    var LEFT_STEPS = 8;
-    if (durationLeftBlicks > 0) {
-      for (var s = 0; s <= LEFT_STEPS; s++) {
-        var t = s / LEFT_STEPS;
-        var cosVal = Math.cos(t * Math.PI / 2);
-        var baseGlide = pitchDiff * (1 - (1 - cosVal) / 2);
-        var bump = prevDepthRightSmt * directionLeft * Math.pow(Math.sin(t * Math.PI), 2);
-        var relPos = t * durationLeftBlicks;
-        var absPos = transitionStart + relPos;
-        var vibOffset = previousNote ? getVibratoValueAt(previousNote, absPos, groupOffset, timeAxis, group) : 0;
-        tPoints.push([relPos, baseGlide + bump + vibOffset]);
-      }
-    } else {
-      tPoints.push([0, pitchDiff / 2]);
-    }
-
-    var RIGHT_STEPS = 8;
-    if (durationRightBlicks > 0) {
-      for (var s = 1; s <= RIGHT_STEPS; s++) {
-        var t = s / RIGHT_STEPS;
-        var sinVal = Math.sin(t * Math.PI / 2);
-        var baseGlide = (pitchDiff / 2) * (1 - sinVal);
-        var bump = params.pitchTransitionDepthLeft * directionRight * Math.pow(Math.sin(t * Math.PI), 2);
-        var relPos = durationLeftBlicks + t * durationRightBlicks;
-        var absPos = transitionStart + relPos;
-        var vibOffset = getVibratoValueAt(note, absPos, groupOffset, timeAxis, group);
-        tPoints.push([relPos, baseGlide + bump + vibOffset]);
-      }
-    } else {
-      tPoints.push([durationLeftBlicks, 0]);
-    }
-
-    var transitionCurve = SV.create("PitchControlCurve");
-    transitionCurve.setPosition(transitionStart);
-    transitionCurve.setPitch(basePitch);
-    transitionCurve.setPoints(tPoints);
-    transitionCurve.setScriptData(PITCH_CONTROL_KEYS.manualModeFlag, true);
-    transitionCurve.setScriptData(PITCH_CONTROL_KEYS.ownerOnset, noteOnset);
-    group.addPitchControl(transitionCurve);
+  var points = [];
+  var pos = phraseStart;
+  while (pos < phraseEnd) {
+    points.push([pos - phraseStart, pitchAt(pos)]);
+    pos += stepBlicks;
   }
+  points.push([phraseEnd - phraseStart, pitchAt(phraseEnd)]);
 
-  var hasPrevContiguous = (previousNote && previousNote.getEnd() === noteOnset && pitchDiff !== 0);
-  var transitionBound = hasPrevContiguous ? transitionEnd : noteOnset;
-  var vibratoStartBlicks = secondsToBlicksAt(params.vibratoStart, absOnset, timeAxis);
-  var vibratoStartPosition = Math.max(noteOnset + vibratoStartBlicks, transitionBound);
-
-  var vibratoCurve = null;
-  var hasVibrato = (params.vibratoDepth > 0 && params.vibratoFrequency > 0 && params.vibratoStart < (noteDuration / SV.QUARTER) * (timeAxis.getSecondsFromBlick(noteOnset + SV.QUARTER) - timeAxis.getSecondsFromBlick(noteOnset)));
-
-  if (hasVibrato && vibratoStartPosition < rangeEnd) {
-    var absVibratoStart = vibratoStartPosition + groupOffset;
-    var periodSeconds = 1.0 / params.vibratoFrequency;
-    var periodBlicks = secondsToBlicksAt(periodSeconds, absVibratoStart, timeAxis);
-
-    if (periodBlicks > 0) {
-      var vibratoPoints = [];
-      var currentPosition = vibratoStartPosition;
-      var stepBlicks = periodBlicks / 8;
-
-      var minStepBlicks = secondsToBlicksAt(0.002, absVibratoStart, timeAxis);
-      if (stepBlicks < minStepBlicks) {
-        stepBlicks = minStepBlicks;
-      }
-
-      while (currentPosition < rangeEnd) {
-        var relPos = currentPosition - vibratoStartPosition;
-        var pitchOffset = getVibratoValueAt(note, currentPosition, groupOffset, timeAxis, group);
-        vibratoPoints.push([relPos, pitchOffset]);
-        currentPosition += stepBlicks;
-      }
-
-      if (vibratoPoints.length >= 2) {
-        vibratoPoints.push([rangeEnd - vibratoStartPosition, getVibratoValueAt(note, rangeEnd, groupOffset, timeAxis, group)]);
-
-        vibratoCurve = SV.create("PitchControlCurve");
-        vibratoCurve.setPosition(vibratoStartPosition);
-        vibratoCurve.setPitch(basePitch);
-        vibratoCurve.setPoints(vibratoPoints);
-        vibratoCurve.setScriptData(PITCH_CONTROL_KEYS.manualModeFlag, true);
-        vibratoCurve.setScriptData(PITCH_CONTROL_KEYS.ownerOnset, noteOnset);
-      }
-    }
-  }
-
-  var flatStart = transitionBound;
-  var flatEnd = (vibratoCurve !== null) ? vibratoStartPosition : rangeEnd;
-
-  if (flatEnd > flatStart) {
-    var flatCurve = SV.create("PitchControlCurve");
-    flatCurve.setPosition(flatStart);
-    flatCurve.setPitch(basePitch);
-    flatCurve.setPoints([
-      [0, 0],
-      [flatEnd - flatStart, 0]
-    ]);
-    flatCurve.setScriptData(PITCH_CONTROL_KEYS.manualModeFlag, true);
-    flatCurve.setScriptData(PITCH_CONTROL_KEYS.ownerOnset, noteOnset);
-    group.addPitchControl(flatCurve);
-  }
-
-  if (vibratoCurve !== null) {
-    group.addPitchControl(vibratoCurve);
+  if (points.length >= 2) {
+    var curve = SV.create("PitchControlCurve");
+    curve.setPosition(phraseStart);
+    curve.setPitch(firstBasePitch);
+    curve.setPoints(points);
+    tagManualPitchControl(curve, phraseNotes[0]);
+    group.addPitchControl(curve);
   }
 }
 
-function applyToSelectedNotes(isReset) {
+function applyToSelectedNotes() {
+  isApplying = true;
   vibratoCache = {};
   var editor = SV.getMainEditor();
-  var selection = editor.getSelection();
-  var selectedNotes = selection.getSelectedNotes();
-  
-  if (selectedNotes.length === 0) {
-    statusTextValue.setValue("No notes selected");
+  if (!editor) {
+    isApplying = false;
     return;
   }
-  
+  var selection = editor.getSelection();
+  if (!selection) {
+    isApplying = false;
+    return;
+  }
+  var selectedNotes = selection.getSelectedNotes();
+
+  if (selectedNotes.length === 0) {
+    statusTextValue.setValue("No notes selected");
+    isApplying = false;
+    return;
+  }
+
   var currentGroup = editor.getCurrentGroup();
+  if (!currentGroup) {
+    isApplying = false;
+    return;
+  }
   var group = currentGroup.getTarget();
+  if (!group) {
+    isApplying = false;
+    return;
+  }
   var newParamsToSet = loadNoteParametersFromWidgetValues();
 
   SV.getProject().newUndoRecord();
-  
+
   for (var i = 0; i < selectedNotes.length; i++) {
     var note = selectedNotes[i];
-    if (isReset) {
-      resetNoteParameters(note);
-    } else {
-      saveNoteParameters(note, newParamsToSet);
+    saveNoteParameters(note, newParamsToSet);
+    if (!newParamsToSet.manualModeEnabled) {
+      restoreManualExpression(note);
     }
   }
 
   var notesToProcess = [];
+  var processedIds = {};
   var processedOnsets = {};
 
   function collectNotes(note) {
-    var onset = note.getOnset();
-    if (processedOnsets[onset]) {
-      return;
-    }
-    processedOnsets[onset] = true;
+    var noteId = getNoteId(note);
+    if (processedIds[noteId]) return;
+    processedIds[noteId] = true;
+    processedOnsets[note.getOnset()] = true;
     notesToProcess.push(note);
 
-    var previousNote = findPreviousNote(note, group);
-    if (previousNote && previousNote.getEnd() === onset) {
-      var prevParams = loadNoteParameters(previousNote);
-      if (prevParams.enabled) {
-        collectNotes(previousNote);
-      }
+    var prev = findPreviousNote(note, group);
+    if (isContiguous(prev, note)) {
+      var prevParams = loadNoteParameters(prev);
+      if (prevParams.enabled) collectNotes(prev);
     }
 
-    var nextNote = findNextNote(note, group);
-    if (nextNote && note.getEnd() === nextNote.getOnset()) {
-      var nextParams = loadNoteParameters(nextNote);
-      if (nextParams.enabled) {
-        collectNotes(nextNote);
-      }
+    var next = findNextNote(note, group);
+    if (isContiguous(note, next)) {
+      var nextParams = loadNoteParameters(next);
+      if (nextParams.enabled) collectNotes(next);
     }
   }
 
@@ -566,12 +703,13 @@ function applyToSelectedNotes(isReset) {
   var pitchControlsToRemove = [];
   for (var i = 0; i < group.getNumPitchControls(); i++) {
     var pitchControl = group.getPitchControl(i);
+    if (!pitchControl) continue;
     if (pitchControl.getScriptData(PITCH_CONTROL_KEYS.manualModeFlag) === true) {
+      var ownerId = pitchControl.getScriptData(PITCH_CONTROL_KEYS.ownerId);
       var owner = pitchControl.getScriptData(PITCH_CONTROL_KEYS.ownerOnset);
-      if (owner !== undefined) {
-        if (processedOnsets[owner]) {
-          pitchControlsToRemove.push(i);
-        }
+      if ((ownerId !== undefined && processedIds[ownerId]) ||
+          (ownerId === undefined && owner !== undefined && processedOnsets[owner])) {
+        pitchControlsToRemove.push(i);
       } else {
         var pos = pitchControl.getPosition();
         for (var j = 0; j < notesToProcess.length; j++) {
@@ -593,50 +731,60 @@ function applyToSelectedNotes(isReset) {
     group.removePitchControl(pitchControlsToRemove[i]);
   }
 
-  if (isReset) {
-    for (var i = 0; i < notesToProcess.length; i++) {
-      notesToProcess[i].setAttributes({
-        "expValueX": 0,
-        "expValueY": 0
-      });
+  var enabledNotes = [];
+  for (var i = 0; i < notesToProcess.length; i++) {
+    var n = notesToProcess[i];
+    var params = loadNoteParameters(n);
+    if (params.enabled) {
+      enableManualExpression(n);
+      enabledNotes.push(n);
     }
-  } else {
-    for (var i = 0; i < notesToProcess.length; i++) {
-      var n = notesToProcess[i];
-      var params = loadNoteParameters(n);
-      if (params.enabled) {
-        n.setAttributes({
-          "expValueX": -1,
-          "expValueY": -1
-        });
-        addPitchControlsToNote(n, currentGroup);
+  }
+  enabledNotes.sort(function(a, b) { return a.getOnset() - b.getOnset(); });
+
+  var phrases = [];
+  var currentPhrase = [];
+  for (var i = 0; i < enabledNotes.length; i++) {
+    var n = enabledNotes[i];
+    if (currentPhrase.length === 0) {
+      currentPhrase.push(n);
+    } else {
+      var prev = currentPhrase[currentPhrase.length - 1];
+      if (isContiguous(prev, n)) {
+        currentPhrase.push(n);
       } else {
-        n.setAttributes({
-          "expValueX": 0,
-          "expValueY": 0
-        });
+        phrases.push(currentPhrase);
+        currentPhrase = [n];
       }
     }
   }
-  
+  if (currentPhrase.length > 0) phrases.push(currentPhrase);
+
+  for (var p = 0; p < phrases.length; p++) {
+    addPitchControlsToPhrase(phrases[p], currentGroup);
+  }
+
+  isRestoringSelection = true;
   for (var i = 0; i < selectedNotes.length; i++) {
     selection.selectNote(selectedNotes[i]);
   }
-  
+  isRestoringSelection = false;
+  isApplying = false;
+  onSelectionChanged();
+
   statusTextValue.setValue("Applied to " + selectedNotes.length + " note(s)");
 }
 
 function updateWidgetEnabledStates() {
-  var selection = SV.getMainEditor().getSelection();
+  var editor = SV.getMainEditor();
+  if (!editor) return;
+  var selection = editor.getSelection();
+  if (!selection) return;
   var selectedNotes = selection.getSelectedNotes();
   if (selectedNotes.length > 0) {
     var isEnabled = controls.manualModeEnabled.value.getValue();
     for (var key in controls) {
-      if (key === "manualModeEnabled") {
-        controls[key].value.setEnabled(true);
-      } else {
-        controls[key].value.setEnabled(isEnabled);
-      }
+      controls[key].value.setEnabled(key === "manualModeEnabled" ? true : isEnabled);
     }
   } else {
     for (var key in controls) {
@@ -646,26 +794,27 @@ function updateWidgetEnabledStates() {
 }
 
 function onSelectionChanged() {
-  var selection = SV.getMainEditor().getSelection();
+  if (isApplying || isRestoringSelection) return;
+  applyGeneration++;
+  isTimeoutRunning = false;
+  var editor = SV.getMainEditor();
+  if (!editor) return;
+  var selection = editor.getSelection();
+  if (!selection) return;
   var selectedNotes = selection.getSelectedNotes();
-  
+
   if (selectedNotes.length > 0) {
     var params = loadNoteParameters(selectedNotes[0]);
     updateWidgetValues(params);
-    
+
     var enabledCount = 0;
     var mixedStatus = false;
     var firstNoteEnabled = isManualModeEnabled(selectedNotes[0]);
-    
     for (var i = 0; i < selectedNotes.length; i++) {
-      if (isManualModeEnabled(selectedNotes[i])) {
-        enabledCount++;
-      }
-      if (i > 0 && isManualModeEnabled(selectedNotes[i]) !== firstNoteEnabled) {
-        mixedStatus = true;
-      }
+      if (isManualModeEnabled(selectedNotes[i])) enabledCount++;
+      if (i > 0 && isManualModeEnabled(selectedNotes[i]) !== firstNoteEnabled) mixedStatus = true;
     }
-    
+
     var statusMsg = selectedNotes.length + " note(s) selected\n";
     if (mixedStatus) {
       statusMsg += "Manual Mode: " + enabledCount + "/" + selectedNotes.length + " enabled (mixed)";
@@ -674,7 +823,7 @@ function onSelectionChanged() {
     } else {
       statusMsg += "Manual Mode: disabled";
     }
-    
+
     statusTextValue.setValue(statusMsg);
   } else {
     statusTextValue.setValue("No notes selected");
@@ -683,38 +832,47 @@ function onSelectionChanged() {
   updateWidgetEnabledStates();
 }
 
-SV.getMainEditor().getSelection().registerSelectionCallback(function(selectionType, isSelected) {
-  if (selectionType == "note") {
-    onSelectionChanged();
-  }
-});
+var editor = SV.getMainEditor();
+if (editor) {
+  var sel = editor.getSelection();
+  if (sel) {
+    sel.registerSelectionCallback(function(selectionType) {
+      if (selectionType === "note" || selectionType === "notes" || !selectionType) {
+        onSelectionChanged();
+      }
+    });
 
-SV.getMainEditor().getSelection().registerClearCallback(function(selectionType) {
-  if (selectionType == "notes") {
-    onSelectionChanged();
+    sel.registerClearCallback(function(selectionType) {
+      if (selectionType === "notes" || selectionType === "note" || !selectionType) {
+        onSelectionChanged();
+      }
+    });
   }
-});
-
-var isTimeoutRunning = false;
-var lastChangeTime = 0;
-
-function debouncedApply() {
-  lastChangeTime = new Date().getTime();
-  if (isTimeoutRunning) {
-    return;
-  }
-  isTimeoutRunning = true;
-  runCheck();
 }
 
-function runCheck() {
+function debouncedApply() {
+  if (isLoadingControls) return;
+  lastChangeTime = new Date().getTime();
+  if (isTimeoutRunning) return;
+  isTimeoutRunning = true;
+  timeoutGeneration = applyGeneration;
+  runCheck(applyGeneration);
+}
+
+function runCheck(generation) {
   SV.setTimeout(50, function() {
+    if (generation !== applyGeneration) {
+      if (generation === timeoutGeneration) {
+        isTimeoutRunning = false;
+      }
+      return;
+    }
     var now = new Date().getTime();
     if (now - lastChangeTime >= 150) {
       isTimeoutRunning = false;
       applyToSelectedNotes();
     } else {
-      runCheck();
+      runCheck(generation);
     }
   });
 }
@@ -722,6 +880,7 @@ function runCheck() {
 for (var key in controls) {
   (function(currentKey) {
     controls[currentKey].value.setValueChangeCallback(function() {
+      if (isLoadingControls) return;
       debouncedApply();
       if (currentKey === "manualModeEnabled") {
         updateWidgetEnabledStates();
@@ -730,8 +889,10 @@ for (var key in controls) {
   })(key);
 }
 
+onSelectionChanged();
+
 function getSidePanelSectionState() {
-  var section = {
+  return {
     "title": "Manual Pitch Mode",
     "rows": [
       {
@@ -798,8 +959,8 @@ function getSidePanelSectionState() {
             "type": "Slider",
             "text": "Depth Left",
             "format": "%1.2f smt.",
-            "minValue": -2.00,
-            "maxValue": 2.00,
+            "minValue": -6.00,
+            "maxValue": 6.00,
             "interval": 0.01,
             "value": controls.pitchTransitionDepthLeft.value,
             "width": 1.0
@@ -813,8 +974,8 @@ function getSidePanelSectionState() {
             "type": "Slider",
             "text": "Depth Right",
             "format": "%1.2f smt.",
-            "minValue": -2.00,
-            "maxValue": 2.00,
+            "minValue": -6.00,
+            "maxValue": 6.00,
             "interval": 0.01,
             "value": controls.pitchTransitionDepthRight.value,
             "width": 1.0
@@ -830,7 +991,7 @@ function getSidePanelSectionState() {
             "text": "Start",
             "format": "%1.3f sec",
             "minValue": 0.000,
-            "maxValue": 2.000,
+            "maxValue": 1.000,
             "interval": 0.005,
             "value": controls.vibratoStart.value,
             "width": 1.0
@@ -844,8 +1005,8 @@ function getSidePanelSectionState() {
             "type": "Slider",
             "text": "Left",
             "format": "%1.2f sec",
-            "minValue": 0.00,
-            "maxValue": 1.00,
+            "minValue": 0.02,
+            "maxValue": 0.50,
             "interval": 0.01,
             "value": controls.vibratoLeftEase.value,
             "width": 0.5
@@ -854,8 +1015,8 @@ function getSidePanelSectionState() {
             "type": "Slider",
             "text": "Right",
             "format": "%1.2f sec",
-            "minValue": 0.00,
-            "maxValue": 1.00,
+            "minValue": 0.02,
+            "maxValue": 0.50,
             "interval": 0.01,
             "value": controls.vibratoRightEase.value,
             "width": 0.5
@@ -870,7 +1031,7 @@ function getSidePanelSectionState() {
             "text": "Depth",
             "format": "%1.2f smt.",
             "minValue": 0.00,
-            "maxValue": 3.00,
+            "maxValue": 2.00,
             "interval": 0.01,
             "value": controls.vibratoDepth.value,
             "width": 1.0
@@ -884,8 +1045,8 @@ function getSidePanelSectionState() {
             "type": "Slider",
             "text": "Freq",
             "format": "%1.2f Hz",
-            "minValue": 3.00,
-            "maxValue": 8.00,
+            "minValue": 1.00,
+            "maxValue": 10.00,
             "interval": 0.05,
             "value": controls.vibratoFrequency.value,
             "width": 1.0
@@ -899,8 +1060,8 @@ function getSidePanelSectionState() {
             "type": "Slider",
             "text": "Phase",
             "format": "%1.3f x",
-            "minValue": -0.500,
-            "maxValue": 0.500,
+            "minValue": -1.000,
+            "maxValue": 1.000,
             "interval": 0.010,
             "value": controls.vibratoPhase.value,
             "width": 1.0
@@ -947,5 +1108,4 @@ function getSidePanelSectionState() {
       }
     ]
   };
-  return section;
 }
